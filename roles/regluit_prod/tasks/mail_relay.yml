@@ -1,0 +1,131 @@
+---
+# Relay the server's own mail through Amazon SES.
+#
+# Why: the watchdogs (mem_alert.sh, wsgi_wedge_watch.sh,
+# apache_liveness_watch.sh), the nightly log copy and cron all hand mail to
+# the local /usr/sbin/sendmail. With a bare postfix that mail leaves straight
+# from the instance, unauthenticated, and Gmail refuses it (550 5.7.26), so
+# no alert has ever reached a person. The app's own mail already goes through
+# SES SMTP; this sends postfix the same way, with the same login
+# (host_keys.email_host_user / email_host_password), so it needs no new
+# secret. Each host uses its own SES, exactly as the app does.
+#
+# What changes on the box:
+#   - postfix listens on loopback only: it handles mail this machine sends,
+#     nothing from outside. (Nothing here receives mail.)
+#   - main.cf: relayhost = [email_host]:email_port, SASL auth, TLS required.
+#   - /etc/postfix/sasl_passwd (+ .db), root-only: the SES SMTP login.
+#   - /etc/postfix/sender_canonical: every sender (envelope and From header)
+#     becomes default_from_email, because SES refuses an unverified sender
+#     such as root@<host>. Safe as a catch-all only because of loopback-only
+#     above. Recipients are never rewritten.
+# The scripts and their recipient (mem_alert_email) are unchanged.
+#
+# To check after a run (on the box):
+#   printf 'To: <recipient>\nSubject: alert relay test\n\ntest\n' | sudo /usr/sbin/sendmail -t
+#   sudo grep -E 'relay=email-smtp.*status=sent' /var/log/mail.log | tail -3
+
+- name: Mail relay | install SASL support for postfix
+  become: yes
+  ansible.builtin.apt:
+    name: ['libsasl2-modules', 'ca-certificates']
+    state: present
+  tags: [mail-relay, packages]
+
+# The SES SMTP login. no_log: it is rendered from the vault; never run this
+# task with --diff.
+- name: Mail relay | write the SES SMTP login map
+  become: yes
+  ansible.builtin.copy:
+    dest: /etc/postfix/sasl_passwd
+    content: "[{{ email_host }}]:{{ email_port }} {{ host_keys.email_host_user }}:{{ host_keys.email_host_password }}\n"
+    owner: root
+    group: root
+    mode: '0600'
+  no_log: true
+  register: mail_relay_login
+  tags: [mail-relay, config]
+
+- name: Mail relay | check the login map and its compiled copy
+  become: yes
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false   # no hash of the login file in the output
+  loop:
+    - /etc/postfix/sasl_passwd
+    - /etc/postfix/sasl_passwd.db
+  register: mail_relay_login_stat
+  tags: [mail-relay, config]
+
+# A task, not a handler: if a run fails after the copy, the next run still
+# rebuilds the map, because the .db is missing or older than its source.
+- name: Mail relay | compile the login map
+  become: yes
+  ansible.builtin.command: postmap hash:/etc/postfix/sasl_passwd
+  register: mail_relay_postmap
+  when: >-
+    mail_relay_login is changed
+    or not mail_relay_login_stat.results[1].stat.exists
+    or (mail_relay_login_stat.results[0].stat.exists
+        and mail_relay_login_stat.results[1].stat.mtime < mail_relay_login_stat.results[0].stat.mtime)
+  tags: [mail-relay, config]
+
+- name: Mail relay | keep the compiled login map root-only
+  become: yes
+  ansible.builtin.file:
+    path: /etc/postfix/sasl_passwd.db
+    owner: root
+    group: root
+    mode: '0600'
+  when: not ansible_check_mode
+  tags: [mail-relay, config]
+
+- name: Mail relay | rewrite senders to the verified address
+  become: yes
+  ansible.builtin.copy:
+    dest: /etc/postfix/sender_canonical
+    content: |
+      # Managed by Ansible (regluit_prod/tasks/mail_relay.yml).
+      # SES accepts only verified senders. postfix listens on loopback only,
+      # so every sender here is this machine's own mail.
+      /.+/ {{ default_from_email }}
+    owner: root
+    group: root
+    mode: '0644'
+  register: mail_relay_canonical
+  tags: [mail-relay, config]
+
+- name: Mail relay | point postfix at SES, loopback only
+  become: yes
+  ansible.builtin.lineinfile:
+    path: /etc/postfix/main.cf
+    regexp: '^{{ item.key }}\s*='
+    line: "{{ item.key }} = {{ item.value }}"
+  loop:
+    - { key: inet_interfaces, value: loopback-only }
+    - { key: relayhost, value: "[{{ email_host }}]:{{ email_port }}" }
+    - { key: smtp_sasl_auth_enable, value: "yes" }
+    - { key: smtp_sasl_security_options, value: noanonymous }
+    - { key: smtp_sasl_password_maps, value: "hash:/etc/postfix/sasl_passwd" }
+    - { key: smtp_tls_security_level, value: encrypt }
+    - { key: smtp_tls_CAfile, value: /etc/ssl/certs/ca-certificates.crt }
+    - { key: sender_canonical_classes, value: "envelope_sender, header_sender" }
+    - { key: sender_canonical_maps, value: "regexp:/etc/postfix/sender_canonical" }
+  loop_control:
+    label: "{{ item.key }}"
+  register: mail_relay_main_cf
+  tags: [mail-relay, config]
+
+# Applied now rather than by a handler, so the watchdogs installed next
+# already send through the relay, and a later failure in the play can't leave
+# postfix running the old config. A restart, not a reload, because a change
+# to inet_interfaces needs one.
+- name: Mail relay | restart postfix to apply
+  become: yes
+  ansible.builtin.service:
+    name: postfix
+    state: restarted
+  when: >-
+    mail_relay_login is changed or mail_relay_postmap is changed
+    or mail_relay_canonical is changed or mail_relay_main_cf is changed
+  tags: [mail-relay, config]
