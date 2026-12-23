@@ -89,7 +89,9 @@ mysql_db_host: "{{ vault_mysql_db_host }}"
 mysql_db_port: ""
 email_host: "{{ vault_email_host }}"
 email_port: 587
-default_from_email: "unglueit@ebookfoundation.org"
+# Not production's address: test sends through the Gluejar account's SES, which
+# accepts only gluejar.com senders.
+default_from_email: "notices@gluejar.com"
 
 ### Variables in common.py ###
 common_keys:

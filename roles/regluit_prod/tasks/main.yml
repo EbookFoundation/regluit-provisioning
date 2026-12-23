@@ -363,6 +363,13 @@
 - name: Run cron tasks
   import_tasks: cron.yml
 
+# Before monitoring: the watchdogs it installs send their alerts through this.
+# Carries the tags of everything that sends mail, so a run limited to one of
+# those still sets up the relay.
+- name: Run mail relay tasks (server mail through SES)
+  import_tasks: mail_relay.yml
+  tags: [mail-relay, monitoring, oom-hardening, log-shipping]
+
 - name: Run monitoring tasks (memory alert + wsgi wedge watcher)
   import_tasks: monitoring.yml
   tags: [monitoring, oom-hardening]
