@@ -183,6 +183,20 @@ RewriteRule ^ - [F]
 # bots (GPTBot/ClaudeBot/Meta/Googlebot/DotBot) do not use these UA strings.
 RewriteCond %{HTTP_USER_AGENT} "Chrome/1([0-2][0-9]|3[0-3])\." [NC]
 RewriteRule ^ - [F]
+#
+# Outdated Firefox (2026-12-30): a high-volume crawler claims to be Firefox
+# versions between 100 and 149. Its first set of versions changed within an
+# hour, so the whole range is refused. The match is deliberately on its exact
+# form, an agent string ending in "Firefox/NNN.0".
+# The extended-support versions (115, 128, 140) may be real readers, so this
+# rule refuses them only when the referer is exactly our home page, which
+# nearly all of the crawler's requests claimed.
+# Reads as: old Firefox AND (not extended-support OR home-page referer).
+# Revert = delete these lines and rerun --tags apache-config.
+RewriteCond %{HTTP_USER_AGENT} "Firefox/1[0-4][0-9]\.0$"
+RewriteCond %{HTTP_USER_AGENT} "!Firefox/(115|128|140)\.0$" [OR]
+RewriteCond %{HTTP_REFERER} ^https?://({{ [server_name, alt_server_name] | select | map('regex_escape') | join('|') }})/$ [NC]
+RewriteRule ^ - [F]
 # ---------------------------------------------------------------------------
 
 # --- Language-filter crawl block (2026-11-12, security-private #43) ---------
